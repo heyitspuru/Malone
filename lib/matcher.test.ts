@@ -5,7 +5,7 @@
  * different address in a brand new thread, and must still flip the original application.
  */
 import assert from 'node:assert/strict';
-import { preFilter, mentionsCompany, parseMatch } from './matcher.ts';
+import { preFilter, mentionsCompany, parseMatch, jobRefs } from './matcher.ts';
 import type { MessageMeta } from './classify.ts';
 
 const app = (company: string, role: string, domains: string[]) => ({
@@ -34,12 +34,41 @@ const APPS = {
   a3: app('Stripe', 'Backend Engineer', ['stripe.com']),
 };
 
-// --- Domain match: decisive, and must skip the LLM ---------------------------
+// --- Domain match surfaces a candidate, but is NOT sufficient on its own ------
 {
   const { candidates, byDomain } = preFilter(msg('noreply@pwc.com', 'Update'), APPS);
   assert.equal(byDomain.length, 1);
   assert.equal(candidates.length, 1);
   assert.equal(byDomain[0].appId, 'a1');
+}
+
+// --- Regression: one rejection must not repaint an entire employer ------------
+//
+// Observed live. Only one JPMorgan application was on file, so EVERY email from
+// jpmchase.com matched it by domain — including a different requisition and a
+// "your submission is saved as a draft" reminder. A rejection for job 210760016 then
+// propagated through commit() and turned all of JPMorgan red.
+assert.deepEqual(jobRefs('We received your job application (Job Number: 210760016)'), ['210760016']);
+assert.deepEqual(jobRefs('Your job application status (Job number: 210757444)'), ['210757444']);
+assert.deepEqual(jobRefs('Reminder: your submission is saved as a draft'), [], 'no ref, no identity claim');
+assert.deepEqual(jobRefs('Req #: REQ-4821 for the role'), ['REQ-4821']);
+
+{
+  // Two requisitions at one employer. An email naming one must never be viable for the other.
+  const jpm = {
+    a1: app('JPMorgan Chase', 'We received your job application (Job Number: 210760016)', ['jpmchase.com']),
+    a2: app('JPMorgan Chase', 'We received your job application (Job Number: 210757444)', ['jpmchase.com']),
+  };
+  const { candidates } = preFilter(msg('no-reply@jpmchase.com', 'Your job application status (Job number: 210760016)'), jpm);
+  assert.equal(candidates.length, 2, 'both surface on domain');
+
+  const refs = jobRefs('Your job application status (Job number: 210760016)');
+  const viable = candidates.filter((c) => {
+    const theirs = jobRefs(`${c.app.role} ${c.app.company}`);
+    return theirs.length === 0 || theirs.some((r) => refs.includes(r));
+  });
+  assert.equal(viable.length, 1, 'a conflicting requisition number must exclude the other application');
+  assert.equal(viable[0].appId, 'a1');
 }
 
 // Subdomains of a known sender domain still match.

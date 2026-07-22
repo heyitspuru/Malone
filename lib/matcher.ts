@@ -20,8 +20,9 @@ export type Candidate = { appId: string; app: Application };
 const MIN_TOKEN = 3;
 
 /**
- * Registry pre-filter. Returns candidate applications by sender domain or company-name hit,
- * plus whether the domain alone identified exactly one — which is strong enough to skip the LLM.
+ * Registry pre-filter. Returns candidate applications by sender domain or company-name hit.
+ * `byDomain` is reported separately for diagnostics — it is deliberately NOT sufficient on its
+ * own to accept a match; see matchThread.
  */
 export function preFilter(
   msg: MessageMeta,
@@ -66,31 +67,55 @@ export type MatchResult =
 
 export const MIN_MATCH_CONFIDENCE = 0.6;
 
+/** Requisition / job numbers, e.g. "Job Number: 210760016" or "(REQ-4821)". */
+export function jobRefs(text: string): string[] {
+  const out = new Set<string>();
+  for (const m of text.matchAll(/\b(?:job|req(?:uisition)?|position|vacancy)\s*(?:number|no\.?|id|#)?\s*[:#-]?\s*([A-Z]{0,4}-?\d{4,})/gi))
+    out.add(m[1].toUpperCase());
+  return [...out];
+}
+
 /**
  * Resolves which application a thread belongs to.
  *
- * A single domain-only candidate is accepted without an LLM call — deviating from the spec's
- * "pre-filter then always ask" because a unique ATS domain match is already decisive and the
- * call would be pure cost. Two applications at the same employer (two roles at the same company
- * is common) collapse to multiple candidates and *do* go to the model, which is the case that
- * actually needs judgement.
+ * A domain match alone is NOT accepted, and that is a correction rather than a preference.
+ * Auto-accepting a single domain-only candidate looked safe — a unique ATS domain seems
+ * decisive — but on a real inbox every email from a large employer matched the one application
+ * on file for them, including mail about an entirely different requisition. One rejection then
+ * propagated through `commit()` and turned that employer's whole history red.
+ *
+ * So: an explicit requisition number that disagrees is a hard no, and everything else goes to
+ * the model. The registry pre-filter still keeps the model out of it entirely when nothing
+ * plausibly matches, which is the common case.
  */
 export async function matchThread(
   msg: MessageMeta,
   apps: Record<string, Application>,
   settings: Settings,
 ): Promise<MatchResult> {
-  const { candidates, byDomain } = preFilter(msg, apps);
-
+  const { candidates } = preFilter(msg, apps);
   if (candidates.length === 0) return { kind: 'unmatched', reason: 'no registry candidates' };
-  if (byDomain.length === 1 && candidates.length === 1)
-    return { kind: 'matched', appId: byDomain[0].appId, source: 'domain', confidence: 1 };
+
+  // A requisition number is an exact identity claim. If both sides carry one and they differ,
+  // this is a different application at the same employer — never merge them.
+  const refs = jobRefs(`${msg.subject} ${msg.body ?? msg.snippet}`);
+  const viable = refs.length
+    ? candidates.filter((c) => {
+        const theirs = jobRefs(`${c.app.role} ${c.app.company}`);
+        return theirs.length === 0 || theirs.some((r) => refs.includes(r));
+      })
+    : candidates;
+
+  if (viable.length === 0)
+    return { kind: 'unmatched', reason: `job ref ${refs.join(',')} matches no known application` };
 
   const key = settings.apiKeys[settings.provider];
-  if (!key) return { kind: 'unmatched', reason: 'ambiguous, no API key to resolve' };
+  // No key means no way to confirm. Leaving it unmatched is right: an unattached thread
+  // shows as Unmatched, whereas a wrong attach silently corrupts an application's history.
+  if (!key) return { kind: 'unmatched', reason: 'no API key to confirm the match' };
 
   const provider = PROVIDERS[settings.provider as ProviderId] ?? PROVIDERS.anthropic;
-  const prompt = buildMatchPrompt(msg, candidates);
+  const prompt = buildMatchPrompt(msg, viable);
 
   let raw = '';
   try {
@@ -99,7 +124,7 @@ export async function matchThread(
     return { kind: 'unmatched', reason: e instanceof Error ? e.message : String(e) };
   }
 
-  const parsed = parseMatch(raw, new Set(candidates.map((c) => c.appId)));
+  const parsed = parseMatch(raw, new Set(viable.map((c) => c.appId)));
   if (!parsed.ok) return { kind: 'unmatched', reason: parsed.error, raw };
   if (!parsed.appId) return { kind: 'unmatched', reason: 'model found no match', raw };
   if (parsed.confidence < MIN_MATCH_CONFIDENCE)
@@ -120,7 +145,7 @@ export function buildMatchPrompt(msg: MessageMeta, candidates: Candidate[]): str
     JSON.stringify(list),
     '',
     `Email — From: ${msg.from} | Subject: ${msg.subject}`,
-    `Snippet: ${msg.snippet.slice(0, 400)}`,
+    `Body: ${(msg.body || msg.snippet).slice(0, 600)}`,
     '',
     'Return {"appId": <one appId from the list, or null>, "confidence": 0-1, "reason": "<one line>"}',
     'Return null unless you are confident. A wrong match corrupts an application\'s history.',
