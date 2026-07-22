@@ -139,22 +139,22 @@
       .saved { font-size: 11px; color: var(--progressing); min-height: 15px; display: block; }
 
       /* ---- legend ---- */
-      .legend { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
-      .legend summary {
-        cursor: pointer; font-size: 11px; color: var(--muted);
-        list-style: none; user-select: none;
+      dl.legend {
+        display: block; margin: 0;
       }
-      .legend summary::-webkit-details-marker { display: none; }
-      .legend summary::before { content: '▸ '; }
-      .legend[open] summary::before { content: '▾ '; }
-      .legend dl {
-        display: grid; grid-template-columns: auto 1fr;
-        gap: 6px 8px; align-items: baseline; margin: 10px 0 2px;
+      dl.legend dt {
+        display: flex; align-items: center; gap: 9px;
+        margin-top: 11px; color: var(--fg);
       }
-      .legend dt { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
-      .legend dt i { width: 8px; height: 8px; border-radius: 2px; flex: 0 0 auto; }
-      .legend dt b { font-weight: 600; font-size: 11px; }
-      .legend dd { margin: 0; font-size: 11px; color: var(--muted); }
+      dl.legend dt:first-child { margin-top: 0; }
+      /* A stripe, not a dot — it mirrors exactly what the Gmail row shows. */
+      dl.legend dt i {
+        width: 4px; height: 15px; border-radius: 2px; flex: 0 0 auto;
+      }
+      dl.legend dt b { font-weight: 600; font-size: 12px; }
+      dl.legend dd {
+        margin: 1px 0 0 13px; font-size: 11px; color: var(--muted);
+      }
 
       dl {
         display: grid; grid-template-columns: 1fr auto; gap: 3px 8px;
@@ -175,10 +175,11 @@
     </header>
 
     <div role="tablist" aria-label="Sections">
-      <button role="tab" id="tab-apps" aria-controls="panel-apps" aria-selected="true">Applications</button>
+      <button role="tab" id="tab-apps" aria-controls="panel-apps" aria-selected="true">Apps</button>
       <button role="tab" id="tab-review" aria-controls="panel-review" aria-selected="false">
         Review<span class="badge" id="reviewBadge" hidden></span>
       </button>
+      <button role="tab" id="tab-colours" aria-controls="panel-colours" aria-selected="false">Colours</button>
       <button role="tab" id="tab-log" aria-controls="panel-log" aria-selected="false">Log</button>
       <button role="tab" id="tab-setup" aria-controls="panel-setup" aria-selected="false">Setup</button>
     </div>
@@ -186,11 +187,14 @@
     <section role="tabpanel" id="panel-apps" aria-labelledby="tab-apps">
       <div class="filters" id="filters"></div>
       <ul id="appList"></ul>
+    </section>
 
-      <details class="legend">
-        <summary>What the colours mean</summary>
-        <dl id="legend"></dl>
-      </details>
+    <section role="tabpanel" id="panel-colours" aria-labelledby="tab-colours" hidden>
+      <dl id="legend" class="legend"></dl>
+      <p class="note">
+        The stripe on each Gmail row uses these colours. Right-click any row to set or correct
+        its status — corrections are permanent and the classifier won't overwrite them.
+      </p>
     </section>
 
     <section role="tabpanel" id="panel-review" aria-labelledby="tab-review" hidden>

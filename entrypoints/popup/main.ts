@@ -167,8 +167,9 @@ async function renderApps() {
 }
 
 // --- legend -----------------------------------------------------------------
-// Every colour, named and explained. The row stripes carry no text, so this is what stops the
-// inbox relying on colour alone.
+// Its own tab, not a footer: the whole point is answering "what does this stripe mean?" fast,
+// and nobody scrolls a list to find that. The swatch is a stripe rather than a dot so it
+// mirrors exactly what the Gmail row shows.
 
 const LEGEND: [keyof typeof COLOURS, string][] = [
   ['applied', 'Applied — waiting to hear back'],
