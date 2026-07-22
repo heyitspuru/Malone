@@ -1,0 +1,9 @@
+{
+  "extends": "./.wxt/tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    // state.test.ts runs under `node --experimental-strip-types`, which requires the explicit
+    // .ts extension on its import.
+    "allowImportingTsExtensions": true
+  }
+}

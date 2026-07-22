@@ -1,0 +1,126 @@
+/**
+ * chrome.storage.local schema.
+ *
+ * Gmail labels are the canonical state — everything here is cache, registry and log. Deleting
+ * this whole store and reloading must rebuild correct colours from labels alone, so nothing in
+ * here may be the only copy of a thread's state.
+ */
+
+import type { State } from './state';
+import { PROVIDERS, type ProviderId } from './providers';
+
+export type Application = {
+  company: string;
+  role: string;
+  senderDomains: string[]; // grows as the matcher attaches threads
+  threadIds: string[]; // 1..n threads per application
+  state: State; // mirror of the label — cache only
+  alert: boolean; // overlay flag, not a linear state
+  lastInboundTs: number; // ghost detection input
+  createdAt: number;
+};
+
+export type ThreadRecord = {
+  appId: string | null; // null = unmatched-joblike
+  lastClassifiedMessageId: string;
+  /**
+   * Hash of the row's rendered text. Gmail's list gives no message count or historyId we can
+   * anchor to, so this is the cheap "has this thread changed?" signal: a new reply rewrites the
+   * snippet, which changes the hash, which is what triggers a re-look. Costs nothing and needs
+   * no API call to evaluate.
+   */
+  rowHash?: string;
+};
+
+export type Transition = {
+  appId: string;
+  threadId: string;
+  messageId: string;
+  from: State;
+  to: State;
+  source: 'heuristic' | 'llm' | 'manual';
+  inputSnapshot: { subject: string; snippetHash: string };
+  modelId?: string;
+  promptVersion?: string;
+  rawOutput?: string;
+  ts: number;
+};
+
+export type Settings = {
+  provider: ProviderId;
+  /** BYOK, per provider — switching providers must not silently reuse the wrong key. */
+  apiKeys: Partial<Record<ProviderId, string>>;
+  modelId: string;
+  enabledViews: string[];
+};
+
+/** Threads the classifier refused to decide. No transition was applied for any of these. */
+export type ReviewItem = {
+  subject: string;
+  from: string;
+  reason: string;
+  rawOutput: string;
+  modelId: string;
+  ts: number;
+};
+
+export type Schema = {
+  applications: Record<string, Application>;
+  threads: Record<string, ThreadRecord>;
+  transitions: Transition[];
+  needsReview: Record<string, ReviewItem>;
+  settings: Settings;
+  syncState: { lastFullScanTs: number };
+};
+
+export const DEFAULTS: Schema = {
+  applications: {},
+  threads: {},
+  transitions: [],
+  needsReview: {},
+  settings: {
+    provider: 'anthropic',
+    apiKeys: {},
+    modelId: PROVIDERS.anthropic.defaultModel,
+    enabledViews: [],
+  },
+  syncState: { lastFullScanTs: 0 },
+};
+
+export async function get<K extends keyof Schema>(key: K): Promise<Schema[K]> {
+  const got = await browser.storage.local.get(key);
+  return (got[key] as Schema[K]) ?? DEFAULTS[key];
+}
+
+export async function set<K extends keyof Schema>(key: K, value: Schema[K]): Promise<void> {
+  await browser.storage.local.set({ [key]: value });
+}
+
+/**
+ * The transitions log is append-only — records are never edited or removed, because the log is
+ * the only way to reconstruct why a thread ended up where it did.
+ */
+export async function appendTransition(t: Transition): Promise<void> {
+  const log = await get('transitions');
+  log.push(t);
+  await set('transitions', log);
+}
+
+/** A manual correction is final: the classifier must never overwrite one. */
+export async function isManuallySet(threadId: string): Promise<boolean> {
+  const log = await get('transitions');
+  return log.some((t) => t.threadId === threadId && t.source === 'manual');
+}
+
+/** Wipes every key we own. Labels are handled separately — see clearData in the worker. */
+export async function wipe(): Promise<void> {
+  await browser.storage.local.remove([
+    ...(Object.keys(DEFAULTS) as (keyof Schema)[]),
+    // phase 0 harness keys
+    'spikeReport',
+    'live',
+    'demo',
+    'lastClassify',
+    'forceClassify',
+  ]);
+}

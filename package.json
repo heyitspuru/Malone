@@ -1,0 +1,19 @@
+{
+  "name": "malone",
+  "description": "Colour-codes Gmail inbox rows by job-application status.",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "wxt",
+    "build": "wxt build",
+    "compile": "tsc --noEmit",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test lib/*.test.ts",
+    "postinstall": "wxt prepare",
+    "validate:llm": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/validate-llm.ts"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "wxt": "^0.20.27"
+  }
+}

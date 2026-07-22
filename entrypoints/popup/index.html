@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Malone</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: light-dark(#ffffff, #1b1b1d);
+        --fg: light-dark(#1a1a1c, #e8e8ea);
+        --muted: light-dark(#5f6165, #a1a3a8);
+        --line: light-dark(#e3e4e7, #34363a);
+        --raised: light-dark(#f6f7f8, #232427);
+        --accent: light-dark(#2563eb, #7aa2f7);
+
+        --applied: #f5b301;
+        --progressing: #2e9e5b;
+        --offer: #8b5cf6;
+        --rejected: #d64545;
+        --ghosted: #3b82c4;
+        --alert: #f97316;
+        --unmatched: #9ca3af;
+      }
+
+      * { box-sizing: border-box; }
+
+      body {
+        width: 380px;
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+
+      /* ---- header ---- */
+      header {
+        display: flex; align-items: center; gap: 8px;
+        padding: 12px 14px 10px;
+      }
+      h1 { flex: 1; margin: 0; font-size: 13px; font-weight: 650; letter-spacing: .2px; }
+      .count {
+        font-variant-numeric: tabular-nums; font-size: 11px; color: var(--muted);
+      }
+
+      /* ---- tabs ---- */
+      [role="tablist"] {
+        display: flex; gap: 2px; padding: 0 10px;
+        border-bottom: 1px solid var(--line);
+      }
+      [role="tab"] {
+        flex: 1; padding: 7px 4px 8px; min-height: 34px;
+        border: 0; border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0;
+        background: transparent; color: var(--muted);
+        font: inherit; font-size: 12px; cursor: pointer;
+      }
+      [role="tab"]:hover { background: var(--raised); color: var(--fg); }
+      [role="tab"][aria-selected="true"] {
+        color: var(--fg); font-weight: 600; border-bottom-color: var(--accent);
+      }
+      [role="tab"] .badge {
+        display: inline-block; min-width: 16px; margin-left: 4px; padding: 0 4px;
+        border-radius: 8px; background: var(--alert); color: #fff;
+        font-size: 10px; font-weight: 600; font-variant-numeric: tabular-nums;
+      }
+      :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+      [role="tabpanel"] { padding: 12px 14px 14px; }
+      [hidden] { display: none !important; }
+
+      /* ---- filters ---- */
+      .filters { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 10px; }
+      .filters button {
+        padding: 3px 9px; min-height: 24px;
+        border: 1px solid var(--line); border-radius: 999px;
+        background: transparent; color: var(--muted);
+        font: inherit; font-size: 11px; cursor: pointer;
+      }
+      .filters button[aria-pressed="true"] {
+        background: var(--fg); color: var(--bg); border-color: var(--fg);
+      }
+
+      /* ---- lists ---- */
+      ul { list-style: none; margin: 0; padding: 0; }
+      li.item {
+        display: grid; grid-template-columns: 8px 1fr auto; gap: 9px; align-items: baseline;
+        padding: 8px 0; border-bottom: 1px solid var(--line);
+      }
+      li.item:last-child { border-bottom: 0; }
+      .dot { width: 8px; height: 8px; border-radius: 2px; align-self: center; }
+      .who { min-width: 0; }
+      .who b { font-weight: 600; }
+      .who span {
+        display: block; color: var(--muted); font-size: 11px;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      .meta { text-align: right; white-space: nowrap; }
+      .chip { font-size: 11px; font-weight: 600; }
+      .when {
+        display: block; color: var(--muted); font-size: 10px;
+        font-variant-numeric: tabular-nums;
+      }
+      a.thread { color: inherit; text-decoration: none; }
+      a.thread:hover .who b { text-decoration: underline; }
+
+      .empty {
+        padding: 22px 4px; text-align: center; color: var(--muted); font-size: 12px;
+      }
+
+      /* ---- log ---- */
+      pre {
+        margin: 0; padding: 9px; max-height: 260px; overflow: auto;
+        border-radius: 7px; background: var(--raised);
+        font: 11px/1.45 ui-monospace, "Cascadia Code", monospace;
+        white-space: pre-wrap; word-break: break-word;
+      }
+      pre:empty { display: none; }
+
+      /* ---- setup ---- */
+      h2 {
+        margin: 16px 0 8px; font-size: 10px; font-weight: 650;
+        letter-spacing: .6px; text-transform: uppercase; color: var(--muted);
+      }
+      h2:first-child { margin-top: 0; }
+      label { display: block; margin-bottom: 4px; font-size: 11px; color: var(--muted); }
+      input, select {
+        width: 100%; padding: 6px 8px; min-height: 32px; margin-bottom: 10px;
+        border: 1px solid var(--line); border-radius: 6px;
+        background: var(--bg); color: var(--fg); font: inherit; font-size: 12px;
+      }
+      button.action {
+        width: 100%; padding: 7px; min-height: 34px; margin-bottom: 6px;
+        border: 1px solid var(--line); border-radius: 6px;
+        background: var(--raised); color: var(--fg);
+        font: inherit; font-size: 12px; cursor: pointer;
+      }
+      button.action:hover { border-color: var(--muted); }
+      button.danger { color: var(--rejected); border-color: color-mix(in srgb, var(--rejected) 45%, transparent); }
+      .note { margin: 6px 0 0; font-size: 11px; color: var(--muted); }
+      .saved { font-size: 11px; color: var(--progressing); min-height: 15px; display: block; }
+
+      /* ---- legend ---- */
+      .legend { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+      .legend summary {
+        cursor: pointer; font-size: 11px; color: var(--muted);
+        list-style: none; user-select: none;
+      }
+      .legend summary::-webkit-details-marker { display: none; }
+      .legend summary::before { content: '▸ '; }
+      .legend[open] summary::before { content: '▾ '; }
+      .legend dl {
+        display: grid; grid-template-columns: auto 1fr;
+        gap: 6px 8px; align-items: baseline; margin: 10px 0 2px;
+      }
+      .legend dt { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+      .legend dt i { width: 8px; height: 8px; border-radius: 2px; flex: 0 0 auto; }
+      .legend dt b { font-weight: 600; font-size: 11px; }
+      .legend dd { margin: 0; font-size: 11px; color: var(--muted); }
+
+      dl {
+        display: grid; grid-template-columns: 1fr auto; gap: 3px 8px;
+        margin: 0; font-size: 12px;
+      }
+      dt { color: var(--muted); }
+      dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+      .verdict { font-weight: 600; }
+      .pass { color: var(--progressing); }
+      .fail { color: var(--rejected); }
+    </style>
+  </head>
+
+  <body>
+    <header>
+      <h1>Malone</h1>
+      <span class="count" id="headerCount"></span>
+    </header>
+
+    <div role="tablist" aria-label="Sections">
+      <button role="tab" id="tab-apps" aria-controls="panel-apps" aria-selected="true">Applications</button>
+      <button role="tab" id="tab-review" aria-controls="panel-review" aria-selected="false">
+        Review<span class="badge" id="reviewBadge" hidden></span>
+      </button>
+      <button role="tab" id="tab-log" aria-controls="panel-log" aria-selected="false">Log</button>
+      <button role="tab" id="tab-setup" aria-controls="panel-setup" aria-selected="false">Setup</button>
+    </div>
+
+    <section role="tabpanel" id="panel-apps" aria-labelledby="tab-apps">
+      <div class="filters" id="filters"></div>
+      <ul id="appList"></ul>
+
+      <details class="legend">
+        <summary>What the colours mean</summary>
+        <dl id="legend"></dl>
+      </details>
+    </section>
+
+    <section role="tabpanel" id="panel-review" aria-labelledby="tab-review" hidden>
+      <ul id="reviewList"></ul>
+    </section>
+
+    <section role="tabpanel" id="panel-log" aria-labelledby="tab-log" hidden>
+      <pre id="logView"></pre>
+      <p class="empty" id="logEmpty" hidden>No classifications yet.</p>
+    </section>
+
+    <section role="tabpanel" id="panel-setup" aria-labelledby="tab-setup" hidden>
+      <h2>Provider</h2>
+      <label for="provider">Service</label>
+      <select id="provider"></select>
+      <label for="apiKey">API key <span aria-hidden="true">·</span> stored locally, never sent elsewhere</label>
+      <input id="apiKey" type="password" autocomplete="off" spellcheck="false" />
+      <label for="modelId">Model</label>
+      <input id="modelId" type="text" spellcheck="false" />
+      <button class="action" id="saveSettings">Save</button>
+      <span class="saved" id="saved" role="status"></span>
+      <p class="note" id="providerNote"></p>
+
+      <h2>Diagnostics</h2>
+      <dl>
+        <dt>row anchors</dt><dd class="verdict" id="verdict">–</dd>
+        <dt>rows identified</dt><dd id="identified">–</dd>
+        <dt>observer / sec</dt><dd id="rate">–</dd>
+        <dt>loop guard</dt><dd id="loop">–</dd>
+        <dt>LLM calls</dt><dd id="llmCalls">–</dd>
+      </dl>
+      <button class="action" id="demo" style="margin-top:10px">Toggle demo colours</button>
+      <button class="action" id="labels">Test label round-trip</button>
+      <pre id="log"></pre>
+
+      <h2>Maintenance</h2>
+      <button class="action" id="reclassify">Re-classify all threads</button>
+      <p class="note">
+        Forgets what's been classified so improved rules are applied to old mail. Your manual
+        corrections are kept. Costs LLM calls for anything ambiguous.
+      </p>
+
+      <h2>Danger zone</h2>
+      <button class="action danger" id="clearData">Clear data &amp; delete Malone labels</button>
+    </section>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

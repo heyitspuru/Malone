@@ -1,0 +1,12 @@
+node_modules/
+.output/
+.wxt/
+stats.html
+*.zip
+.env
+.env.local
+malone-key.pem
+*.pem
+
+# Working notes for Claude Code — local only
+CLAUDE.md
