@@ -39,6 +39,8 @@ export default defineContentScript({
     /** Render cache only. Gmail's labels are authoritative; this is never the answer. */
     let states: Record<string, ThreadState> = {};
     let demo = false;
+    /** Set by Clear Data. Nothing is classified or painted until the user re-classifies. */
+    let paused = false;
 
     const rate = () => {
       const cutoff = Date.now() - 1000;
@@ -64,7 +66,7 @@ export default defineContentScript({
 
     /** Pulls fresh state for the visible threads, then repaints. */
     async function refresh() {
-      if (demo || ids.length === 0) return;
+      if (demo || paused || ids.length === 0) return;
       try {
         states = { ...states, ...(await send<Record<string, ThreadState>>({
           type: 'statesFor',
@@ -90,7 +92,7 @@ export default defineContentScript({
     async function classifyVisible() {
       // Single-flight. Overlapping passes classify the same threads twice, and stage 3 is
       // billed per call — the console showed three concurrent passes in one second before this.
-      if (demo || classifying) return;
+      if (demo || paused || classifying) return;
       classifying = true;
       try {
         await runClassify();
@@ -296,6 +298,7 @@ export default defineContentScript({
         states = {};
         repaint();
       }
+      if (changes.paused) paused = Boolean(changes.paused.newValue);
     });
 
     // --- lifecycle -----------------------------------------------------------
@@ -336,8 +339,9 @@ export default defineContentScript({
     const rescan = setInterval(() => void classifyVisible(), 60_000);
     addEventListener('beforeunload', () => clearInterval(rescan));
 
-    void browser.storage.local.get('demo').then(({ demo: d }) => {
+    void browser.storage.local.get(['demo', 'paused']).then(({ demo: d, paused: p }) => {
       demo = Boolean(d);
+      paused = Boolean(p);
       if (demo) paintDemo(true);
     });
 

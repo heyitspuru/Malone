@@ -38,4 +38,26 @@ await Promise.all([failed, atomic(() => readModifyWrite(9))]);
 assert.equal(await failed, 'caught');
 assert.deepEqual(store, [9], 'a rejected operation must not block later ones');
 
+
+
+// --- Reentrancy: a nested atomic() must not deadlock --------------------------
+// The obvious way to fix a lost-update finding is to wrap an outer function in atomic() — but
+// that outer function already awaits atomic() helpers. Nesting must run inline, not wait for a
+// slot that can never open.
+{
+  store = [];
+  const nested = atomic(async () => {
+    await atomic(() => readModifyWrite(1));
+    await atomic(() => readModifyWrite(2));
+    return 'done';
+  });
+  const settled = await Promise.race([nested, sleep(500).then(() => 'DEADLOCK')]);
+  assert.equal(settled, 'done', 'nested atomic() must not deadlock');
+  assert.deepEqual(store, [1, 2]);
+}
+
+// The queue must still be usable afterwards.
+store = [];
+await atomic(() => readModifyWrite(7));
+assert.deepEqual(store, [7], 'queue still works after a nested call');
 console.log('storage write queue: all checks passed');

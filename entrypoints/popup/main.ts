@@ -109,20 +109,23 @@ function renderFilters() {
 async function renderApps() {
   renderFilters();
   const apps = await storage.get('applications');
+  const { paused } = await browser.storage.local.get('paused');
   const list = $('appList');
 
   const rows = Object.entries(apps)
     .filter(([, a]) => filter === 'all' || a.state === filter)
     .sort((a, b) => b[1].lastInboundTs - a[1].lastInboundTs);
 
-  $('headerCount').textContent = `${Object.keys(apps).length} tracked`;
+  $('headerCount').textContent = paused ? 'paused' : `${Object.keys(apps).length} tracked`;
 
   if (rows.length === 0) {
     list.replaceChildren(
       empty(
-        Object.keys(apps).length === 0
-          ? 'Nothing tracked yet. Open Gmail — Malone classifies as it scans.'
-          : 'No applications in this state.',
+        paused
+          ? 'Paused after Clear Data. Use Re-classify all threads in Setup to start again.'
+          : Object.keys(apps).length === 0
+            ? 'Nothing tracked yet. Open Gmail — Malone classifies as it scans.'
+            : 'No applications in this state.',
       ),
     );
     return;

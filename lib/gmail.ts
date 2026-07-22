@@ -77,19 +77,30 @@ let labelsPromise: Promise<Map<string, string>> | null = null;
  * never the account's other labels, or callers would treat the user's own labels as ours.
  */
 export function ensureLabels(): Promise<Map<string, string>> {
-  labelsPromise ??= resolveLabels().catch((e) => {
+  labelsPromise ??= resolveLabels(true).catch((e) => {
     labelsPromise = null; // a failure must not be cached, or we'd never recover
     throw e;
   });
   return labelsPromise;
 }
 
-async function resolveLabels(): Promise<Map<string, string>> {
+/**
+ * Label ids for reading only — never creates anything.
+ *
+ * Read paths must not resurrect labels. `deleteLabels()` removes all seven, and the very next
+ * scan calls a read path; when that read path created missing labels, all seven reappeared in
+ * the sidebar within seconds and Clear Data looked like it had silently failed.
+ */
+export async function readableLabels(): Promise<Map<string, string>> {
+  return resolveLabels(false);
+}
+
+async function resolveLabels(create: boolean): Promise<Map<string, string>> {
   const { labels } = await api<{ labels: { id: string; name: string }[] }>('/labels');
   const byName = new Map(labels.map((l) => [l.name, l.id]));
 
   for (const name of LABELS) {
-    if (byName.has(name)) continue;
+    if (byName.has(name) || !create) continue;
     try {
       const made = await api<{ id: string }>('/labels', {
         method: 'POST',
@@ -110,7 +121,11 @@ async function resolveLabels(): Promise<Map<string, string>> {
       byName.set(name, found.id);
     }
   }
-  return new Map(LABELS.map((name) => [name, byName.get(name)!]));
+  return new Map(
+    LABELS.map((name) => [name, byName.get(name)]).filter(
+      (e): e is [string, string] => e[1] !== undefined,
+    ),
+  );
 }
 
 /** Drops the cache — call after deleting labels, or the ids go stale. */
@@ -239,14 +254,16 @@ export function invalidateStates(): void {
 }
 
 export async function fetchStates(): Promise<Record<string, ThreadState>> {
-  if (statesCache && Date.now() - statesCache.at < STATES_TTL_MS) return statesCache.data;
-  const data = await readStates();
-  statesCache = { at: Date.now(), data };
-  return data;
+  if (!statesCache || Date.now() - statesCache.at >= STATES_TTL_MS)
+    statesCache = { at: Date.now(), data: await readStates() };
+
+  // A copy, not the cache itself. Handing out the live object lets any caller's local tweak
+  // become everyone's truth for the rest of the TTL.
+  return Object.fromEntries(Object.entries(statesCache.data).map(([id, s]) => [id, { ...s }]));
 }
 
 async function readStates(): Promise<Record<string, ThreadState>> {
-  const ids = await ensureLabels();
+  const ids = await readableLabels();
   const out: Record<string, ThreadState> = {};
 
   for (const [name, labelId] of ids) {
@@ -281,8 +298,7 @@ async function readStates(): Promise<Record<string, ThreadState>> {
  * remembering to truncate later.
  */
 export async function fetchMessages(threadId: string): Promise<MessageMeta[]> {
-  const q =
-    'format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date';
+  const q = 'format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date';
   const thread = await api<{
     messages?: {
       id: string;
@@ -364,7 +380,7 @@ function stripHtml(html: string): string {
 /** The Malone labels currently on each of the given threads. Labels are canonical state. */
 export async function readLabels(threadIds: string[]): Promise<Record<string, string[]>> {
   const out: Record<string, string[]> = {};
-  const ids = await ensureLabels();
+  const ids = await readableLabels();
   const nameOf = new Map([...ids].map(([name, id]) => [id, name]));
 
   // ponytail: serial per-thread reads. Batch endpoint or a single list query if this gets slow.

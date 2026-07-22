@@ -108,10 +108,29 @@ export async function set<K extends keyof Schema>(key: K, value: Schema[K]): Pro
  * popup only writes settings, which nothing else touches.
  */
 let queue: Promise<unknown> = Promise.resolve();
+let running = false;
 
 export function atomic<T>(fn: () => Promise<T>): Promise<T> {
-  const run = queue.then(fn, fn);
-  queue = run.catch(() => undefined);
+  // Reentrancy guard. A queued operation that calls atomic() again would wait for a slot that
+  // cannot open until it returns — a permanent deadlock that would look like classification
+  // succeeding while silently writing nothing. Nested calls run inline instead, which is safe
+  // because the queue already guarantees only one body executes at a time.
+  if (running) return fn();
+
+  const guarded = async () => {
+    running = true;
+    try {
+      return await fn();
+    } finally {
+      running = false;
+    }
+  };
+
+  const run = queue.then(guarded, guarded);
+  queue = run.then(
+    () => undefined,
+    () => undefined,
+  );
   return run;
 }
 
@@ -143,5 +162,6 @@ export async function wipe(): Promise<void> {
     'demo',
     'lastClassify',
     'forceClassify',
+    'paused',
   ]);
 }

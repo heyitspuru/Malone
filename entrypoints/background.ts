@@ -64,6 +64,8 @@ async function resetClassification(): Promise<{ cleared: number }> {
   const count = Object.keys(threads).length;
   await set('threads', {});
   await set('needsReview', {});
+  // Re-classifying is an explicit instruction to start working again.
+  await browser.storage.local.set({ paused: false });
   return { cleared: count };
 }
 
@@ -107,6 +109,9 @@ async function clearData(withLabels: boolean): Promise<{ storage: true; labels: 
   await wipe();
   // Written after the wipe so open Gmail tabs can drop their render cache and unpaint at once,
   // rather than showing colours for labels that no longer exist.
-  await browser.storage.local.set({ clearedAt: Date.now() });
+  // Pause as well as clear. Read paths no longer recreate labels, but a classify pass writes
+  // one the moment it decides anything — so without this the seven labels reappear within
+  // seconds and Clear Data looks like it silently failed.
+  await browser.storage.local.set({ clearedAt: Date.now(), paused: true });
   return { storage: true, labels };
 }
