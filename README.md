@@ -31,6 +31,8 @@ Malone reads the mail you already have and paints the answer onto the rows.
 
 ## How it works
 
+### Example: <img width="740" height="322" alt="image" src="https://github.com/user-attachments/assets/38c69b7e-58ae-4626-ae67-8debf21e8bcc" />
+
 ### Gmail labels are the state
 
 Not a database. Each status is a `Malone/*` Gmail label, applied one at a time. That single
