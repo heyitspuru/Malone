@@ -15,7 +15,26 @@ import type { ThreadState } from '@/lib/state';
 export default defineContentScript({
   matches: ['https://mail.google.com/*'],
   main() {
-    const fires: number[] = [];
+    /**
+     * Observer-fire bookkeeping, split on purpose.
+     *
+     * `recent` is a bounded window used for the rate readout — it was an unbounded array, which
+     * meant an hour-long session accumulated tens of thousands of timestamps and re-filtered all
+     * of them on every scan. The gate's 1-hour soak is precisely where that would have shown up.
+     *
+     * `fireCount` is monotonic, because the spike measures deltas across sleeps and trimming a
+     * shared array underneath it would corrupt them (and could go negative).
+     */
+    const recent: number[] = [];
+    let fireCount = 0;
+
+    const noteFire = () => {
+      fireCount++;
+      const now = Date.now();
+      recent.push(now);
+      while (recent.length && now - recent[0] > 2000) recent.shift();
+    };
+
     let ids: string[] = [];
     /** Render cache only. Gmail's labels are authoritative; this is never the answer. */
     let states: Record<string, ThreadState> = {};
@@ -23,7 +42,7 @@ export default defineContentScript({
 
     const rate = () => {
       const cutoff = Date.now() - 1000;
-      return fires.filter((t) => t >= cutoff).length;
+      return recent.filter((t) => t >= cutoff).length;
     };
 
     // --- painting ------------------------------------------------------------
@@ -104,7 +123,7 @@ export default defineContentScript({
 
     const scan = () => {
       try {
-        fires.push(Date.now());
+        noteFire();
         const before = ids.join();
         ids = rows().map(threadIdOf).filter((id): id is string => id !== null);
 
@@ -121,7 +140,7 @@ export default defineContentScript({
             }
           }
         }
-        void report();
+        report();
       } catch (e) {
         console.error('[malone] scan failed, degrading to no colours:', e);
         ids = [];
@@ -186,9 +205,9 @@ export default defineContentScript({
 
       // Infinite-loop guard: a feedback loop keeps firing after we stop writing; ambient Gmail
       // churn does not. Testing for a single stray fire is unmeasurable on a live inbox.
-      const idleStart = fires.length;
+      const idleStart = fireCount;
       await sleep(500);
-      const ambient = fires.length - idleStart;
+      const ambient = fireCount - idleStart;
 
       const wasDemo = demo;
       for (let i = 0; i < 5; i++) {
@@ -198,9 +217,9 @@ export default defineContentScript({
       wasDemo ? paintDemo(true) : repaint();
       await sleep(500);
 
-      const tailStart = fires.length;
+      const tailStart = fireCount;
       await sleep(1500);
-      const tail = fires.length - tailStart;
+      const tail = fireCount - tailStart;
       checks.noRunaway = tail <= Math.max(ambient, 2) + 3;
 
       const pass = Object.values(checks).every(Boolean);
@@ -226,7 +245,25 @@ export default defineContentScript({
 
     // --- popup bridge --------------------------------------------------------
 
-    async function report() {
+    /**
+     * Throttled: this used to write on every observer fire (up to ~7/s), and each write woke
+     * `storage.onChanged` in the popup, which then did four storage reads. Scrolling turned into
+     * a storm of writes describing a row count nobody was watching.
+     */
+    let reportedAt = 0;
+    let reportTimer: ReturnType<typeof setTimeout> | undefined;
+
+    function report() {
+      clearTimeout(reportTimer);
+      const wait = Math.max(0, 1000 - (Date.now() - reportedAt));
+      // Trailing edge, so the final state after a burst is always the one that lands.
+      reportTimer = setTimeout(() => {
+        reportedAt = Date.now();
+        void writeReport();
+      }, wait);
+    }
+
+    async function writeReport() {
       await browser.storage.local.set({
         live: {
           rows: ids.length,
@@ -248,7 +285,7 @@ export default defineContentScript({
           paintDemo(false);
           void refresh();
         }
-        void report();
+        report();
       }
       // Popup asked for a rescan. It has no row hashes of its own, so it pings and we scan.
       if (changes.forceClassify) void classifyVisible();

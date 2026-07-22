@@ -7,7 +7,7 @@
  */
 
 import type { State } from './state';
-import { PROVIDERS, type ProviderId } from './providers';
+import { PROVIDERS, type ProviderId } from './providers.ts';
 
 export type Application = {
   company: string;
@@ -97,13 +97,34 @@ export async function set<K extends keyof Schema>(key: K, value: Schema[K]): Pro
 }
 
 /**
+ * Serialises read-modify-write sequences.
+ *
+ * `chrome.storage` has no atomic update, so `get` → mutate → `set` loses data whenever two of
+ * them interleave — and they do: a palette click can land mid-classify, and two Gmail tabs
+ * classify independently. The transitions log is the audit trail the whole gate rests on, so a
+ * silently dropped record is the worst possible failure here.
+ *
+ * ponytail: single in-process queue. Cross-context writes (popup vs worker) still race, but the
+ * popup only writes settings, which nothing else touches.
+ */
+let queue: Promise<unknown> = Promise.resolve();
+
+export function atomic<T>(fn: () => Promise<T>): Promise<T> {
+  const run = queue.then(fn, fn);
+  queue = run.catch(() => undefined);
+  return run;
+}
+
+/**
  * The transitions log is append-only — records are never edited or removed, because the log is
  * the only way to reconstruct why a thread ended up where it did.
  */
-export async function appendTransition(t: Transition): Promise<void> {
-  const log = await get('transitions');
-  log.push(t);
-  await set('transitions', log);
+export function appendTransition(t: Transition): Promise<void> {
+  return atomic(async () => {
+    const log = await get('transitions');
+    log.push(t);
+    await set('transitions', log);
+  });
 }
 
 /** A manual correction is final: the classifier must never overwrite one. */

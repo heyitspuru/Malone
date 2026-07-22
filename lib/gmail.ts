@@ -149,6 +149,7 @@ export async function setState(threadId: string, state: State | null): Promise<v
       removeLabelIds: remove.map((n) => ids.get(n)!).filter(Boolean),
     }),
   });
+  invalidateStates(); // after the write lands, never before
 }
 
 /** Marks a thread as job-like but unattributable. Not a pipeline state — a request for help. */
@@ -162,6 +163,7 @@ export async function setUnmatched(threadId: string, on: boolean): Promise<void>
       removeLabelIds: on ? [] : [unmatched],
     }),
   });
+  invalidateStates();
 }
 
 /** Toggles the alert overlay without disturbing the underlying pipeline state. */
@@ -175,6 +177,7 @@ export async function setAlert(threadId: string, on: boolean): Promise<void> {
       removeLabelIds: on ? [] : [alert],
     }),
   });
+  invalidateStates();
 }
 
 /** Sets a thread to exactly one Malone label (or none, when `to` is null). */
@@ -190,6 +193,7 @@ export async function setLabel(threadId: string, to: LabelName | null): Promise<
       removeLabelIds: mine.filter((id) => id !== keep),
     }),
   });
+  invalidateStates();
 }
 
 /**
@@ -209,6 +213,7 @@ export async function deleteLabels(): Promise<string[]> {
     deleted.push(label.name);
   }
   forgetLabels(); // the cached ids now point at labels that no longer exist
+  invalidateStates();
   return deleted;
 }
 
@@ -220,7 +225,27 @@ export async function deleteLabels(): Promise<string[]> {
  * This is the function that makes "delete the cache and reload" reconstruct correct colours,
  * so it must never consult storage.
  */
+/**
+ * Short-lived cache. `fetchStates` costs seven list calls, and it was being run on every scroll
+ * that changed the visible rows — one scroll through an inbox could fire dozens of them. The
+ * TTL is short and every write invalidates it, so labels stay authoritative and a palette click
+ * still reads back its own change immediately.
+ */
+let statesCache: { at: number; data: Record<string, ThreadState> } | null = null;
+const STATES_TTL_MS = 15_000;
+
+export function invalidateStates(): void {
+  statesCache = null;
+}
+
 export async function fetchStates(): Promise<Record<string, ThreadState>> {
+  if (statesCache && Date.now() - statesCache.at < STATES_TTL_MS) return statesCache.data;
+  const data = await readStates();
+  statesCache = { at: Date.now(), data };
+  return data;
+}
+
+async function readStates(): Promise<Record<string, ThreadState>> {
   const ids = await ensureLabels();
   const out: Record<string, ThreadState> = {};
 
