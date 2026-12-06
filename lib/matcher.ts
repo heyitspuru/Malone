@@ -1,5 +1,5 @@
-import { domainOf, type MessageMeta } from './classify.ts';
-import { PROVIDERS, type ProviderId } from './providers.ts';
+import { domainOf, isCalendarSender, isSharedDomain, type MessageMeta } from './classify.ts';
+import { PROVIDERS, modelFor, type ProviderId } from './providers.ts';
 import type { Application, Settings } from './storage';
 
 /**
@@ -16,8 +16,21 @@ import type { Application, Settings } from './storage';
 
 export type Candidate = { appId: string; app: Application };
 
+const MEETING_BOILERPLATE =
+  /\b(google\s+(meet|calendar)|calendar-notification@google\.com|[\w.-]*meet\.google\.com\S*|calendar\.google\.com\S*|[\w.-]*teams\.microsoft\.com\S*|microsoft\s+teams|[\w.-]*zoom\.us\S*|zoom\s+(meeting|link|call)|join\s+with\s+\w+(\s+meet)?|webex)/gi;
+
 /** Tokens shorter than this are too collision-prone to match a company by name ("GE", "AI"). */
 const MIN_TOKEN = 3;
+
+/**
+ * Names that identify no employer: the placeholder companyOf returns, and the ATS names that
+ * applications created before companyOf still carry ("Myworkday" matched every Workday email).
+ */
+const NOT_A_NAME = new Set([
+  'unknown', 'myworkday', 'workday', 'greenhouse', 'lever', 'ashbyhq', 'icims', 'smartrecruiters',
+  'taleo', 'successfactors', 'jobvite', 'workable', 'oraclecloud', 'brassring', 'avature',
+  'eightfold', 'phenompeople', 'bamboohr', 'recruitee', 'teamtailor', 'breezy', 'mail', 'careers',
+]);
 
 /**
  * Registry pre-filter. Returns candidate applications by sender domain or company-name hit.
@@ -28,14 +41,26 @@ export function preFilter(
   msg: MessageMeta,
   apps: Record<string, Application>,
 ): { candidates: Candidate[]; byDomain: Candidate[] } {
-  const domain = domainOf(msg.from);
-  const text = `${msg.from}\n${msg.subject}\n${msg.snippet}`;
+  // A calendar notification's domain is the calendar provider's (google.com), not the employer's.
+  const domain = isCalendarSender(msg.from) ? null : domainOf(msg.from);
+  // The body too: an HR email from a personal-looking address often names the employer only in
+  // its opening line or signature. Meeting boilerplate is stripped first — "Join with Google
+  // Meet" in every invite would otherwise make a Google or Microsoft application a candidate for
+  // all of them, turning new-thread invites into Unmatched.
+  const text = `${msg.from}\n${msg.subject}\n${msg.snippet}\n${msg.body ?? ''}`.replace(
+    MEETING_BOILERPLATE,
+    ' ',
+  );
 
   const byDomain: Candidate[] = [];
   const byName: Candidate[] = [];
 
   for (const [appId, app] of Object.entries(apps)) {
-    if (domain && app.senderDomains.some((d) => d === domain || domain.endsWith(`.${d}`))) {
+    // Shared domains are skipped even when already stored: applications created before
+    // isSharedDomain existed hold `myworkday.com`, which would make them a candidate for every
+    // Workday email. Ignoring them here repairs that without a migration.
+    const own = app.senderDomains.filter((d) => !isSharedDomain(d));
+    if (domain && own.some((d) => d === domain || domain.endsWith(`.${d}`))) {
       byDomain.push({ appId, app });
       continue;
     }
@@ -49,7 +74,7 @@ export function preFilter(
 export function mentionsCompany(text: string, company: string): boolean {
   const tokens = company
     .split(/[^A-Za-z0-9]+/)
-    .filter((t) => t.length >= MIN_TOKEN)
+    .filter((t) => t.length >= MIN_TOKEN && !NOT_A_NAME.has(t.toLowerCase()))
     .map((t) => t.toLowerCase());
   if (tokens.length === 0) return false;
 
@@ -61,8 +86,14 @@ function escapeRe(s: string) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * `none`: no application could plausibly own this mail, so it starts a new one.
+ * `unmatched`: there were candidates but none could be confirmed. Never guessed — that is what
+ * Malone/Unmatched and the review queue are for.
+ */
 export type MatchResult =
-  | { kind: 'matched'; appId: string; source: 'domain' | 'llm'; confidence: number }
+  | { kind: 'matched'; appId: string; source: 'ref' | 'llm'; confidence: number }
+  | { kind: 'none'; reason: string }
   | { kind: 'unmatched'; reason: string; raw?: string };
 
 export const MIN_MATCH_CONFIDENCE = 0.6;
@@ -94,7 +125,7 @@ export async function matchThread(
   settings: Settings,
 ): Promise<MatchResult> {
   const { candidates } = preFilter(msg, apps);
-  if (candidates.length === 0) return { kind: 'unmatched', reason: 'no registry candidates' };
+  if (candidates.length === 0) return { kind: 'none', reason: 'no registry candidates' };
 
   // A requisition number is an exact identity claim. If both sides carry one and they differ,
   // this is a different application at the same employer — never merge them.
@@ -106,8 +137,16 @@ export async function matchThread(
       })
     : candidates;
 
+  // A different requisition at a known employer is a different application.
   if (viable.length === 0)
-    return { kind: 'unmatched', reason: `job ref ${refs.join(',')} matches no known application` };
+    return { kind: 'none', reason: `job ref ${refs.join(',')} matches no known application` };
+
+  // The same requisition number on exactly one candidate is an identity match — free.
+  const sameRef = viable.filter((c) =>
+    jobRefs(`${c.app.role} ${c.app.company}`).some((r) => refs.includes(r)),
+  );
+  if (sameRef.length === 1)
+    return { kind: 'matched', appId: sameRef[0].appId, source: 'ref', confidence: 1 };
 
   const key = settings.apiKeys[settings.provider];
   // No key means no way to confirm. Leaving it unmatched is right: an unattached thread
@@ -119,7 +158,7 @@ export async function matchThread(
 
   let raw = '';
   try {
-    raw = await callProvider(provider, key, settings.modelId || provider.defaultModel, prompt);
+    raw = await callProvider(provider, key, modelFor(provider, settings.modelId), prompt);
   } catch (e) {
     return { kind: 'unmatched', reason: e instanceof Error ? e.message : String(e) };
   }

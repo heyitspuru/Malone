@@ -1,14 +1,24 @@
-import { fetchMessages, fetchBody, fetchStates, setState, setAlert, setUnmatched } from './gmail';
+import {
+  fetchMessages,
+  fetchBody,
+  fetchStates,
+  latestInbound,
+  setState,
+  setAlert,
+  setUnmatched,
+} from './gmail';
 import {
   classifyLocal,
   isJobRelated,
-  companyFrom,
+  isSharedDomain,
+  isCalendarSender,
+  companyOf,
   domainOf,
   hash,
   type MessageMeta,
 } from './classify';
 import { classifyWithLlm, MIN_CONFIDENCE, PROMPT_VERSION } from './llm';
-import { canTransition, type State } from './state';
+import { canTransition, dueForGhost, GHOST_AFTER_MS, type State } from './state';
 import { matchThread } from './matcher';
 import * as storage from './storage';
 
@@ -55,6 +65,10 @@ export async function classifyThreads(
 ): Promise<ClassifyReport> {
   const report = { ...EMPTY };
   if (input.length === 0) return report;
+
+  // Not awaited, and isolated: the first sweep over months of applications makes a Gmail call
+  // per thread, and visible rows must not wait for it. A failed sweep never blocks classification.
+  void ghostSweep().catch((e) => console.error('[malone] ghost sweep failed', e));
 
   const [states, threads, settings] = await Promise.all([
     fetchStates(),
@@ -108,8 +122,90 @@ export async function classifyThreads(
       await storage.set('threads', latest);
     });
 
-  await storage.set('syncState', { lastFullScanTs: Date.now() });
+  // Queued, so it can't overwrite the sweep's lastGhostSweepTs with a stale read.
+  await storage.atomic(async () => {
+    const sync = await storage.get('syncState');
+    await storage.set('syncState', { ...sync, lastFullScanTs: Date.now() });
+  });
   return report;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Ghosting is the absence of mail, so no email can ever trigger it — it needs a timer. Runs at
+ * most once a day, piggybacking on a classify pass (the MV3 worker has no other heartbeat).
+ *
+ * `lastInboundTs` is only as good as what Malone happened to see, so each candidate's threads
+ * are re-read before anything is painted: a reply Malone never classified still counts as
+ * contact. A few Gmail calls a day, in exchange for never ghosting a live application.
+ */
+async function ghostSweep() {
+  const now = Date.now();
+  // Check-and-set in one queued step, so two tabs can't both start a sweep.
+  const due = await storage.atomic(async () => {
+    const sync = await storage.get('syncState');
+    if (now - (sync.lastGhostSweepTs ?? 0) < DAY_MS) return false;
+    await storage.set('syncState', { ...sync, lastGhostSweepTs: now });
+    return true;
+  });
+  if (!due) return;
+
+  const [apps, labels] = await Promise.all([storage.get('applications'), fetchStates()]);
+  for (const appId of dueForGhost(apps, now)) {
+    // Per application: one deleted thread must not end the sweep for every app after it — the
+    // order is stable, so it would fail at the same place every day.
+    try {
+      await ghostOne(appId, apps[appId], labels, now);
+    } catch (e) {
+      console.error('[malone] ghost sweep skipped', appId, e);
+    }
+  }
+}
+
+async function ghostOne(
+  appId: string,
+  app: storage.Application,
+  labels: Record<string, { state: State }>,
+  now: number,
+) {
+  // Labels are authoritative. If any thread no longer wears the application's state, a human
+  // (or something Malone didn't record) has ruled on it — corrections made before they updated
+  // the application left exactly this. Ghosting would paint over them, so leave the app alone.
+  if (app.threadIds.some((t) => (labels[t]?.state ?? 'none') !== app.state)) return;
+
+  let newest = app.lastInboundTs;
+  for (const t of app.threadIds) {
+    const inbound = latestInbound(await fetchMessages(t));
+    newest = Math.max(newest, inbound?.ts ?? 0);
+  }
+  const stillDue = now - newest > GHOST_AFTER_MS;
+
+  // Labels first, then storage: a failure part-way leaves storage un-ghosted, so tomorrow's
+  // sweep retries instead of believing a half-painted application is done.
+  if (stillDue) for (const t of app.threadIds) await setState(t, 'ghosted');
+
+  const changed = await storage.atomic(async () => {
+    const latest = await storage.get('applications');
+    const a = latest[appId];
+    if (!a || a.state !== app.state) return false; // moved on while we were reading
+    a.lastInboundTs = newest;
+    if (stillDue) a.state = 'ghosted';
+    await storage.set('applications', latest);
+    return stillDue;
+  });
+  if (!changed) return;
+
+  await storage.appendTransition({
+    appId,
+    threadId: app.threadIds[0] ?? '',
+    messageId: '',
+    from: app.state,
+    to: 'ghosted',
+    source: 'timer',
+    inputSnapshot: { subject: `no mail for ${Math.floor((now - newest) / DAY_MS)} days`, snippetHash: '' },
+    ts: now,
+  });
 }
 
 async function classifyOne(
@@ -118,20 +214,39 @@ async function classifyOne(
   threads: Record<string, storage.ThreadRecord>,
   settings: storage.Settings,
 ): Promise<ClassifyOutcome> {
-  // A human already ruled on this thread. Never overwrite that.
-  if (await storage.isManuallySet(threadId)) return 'skipped-manual';
-
   const record = threads[threadId];
-  const messages = await fetchMessages(threadId);
-  const latest = messages[messages.length - 1];
+  // The newest message from someone other than the user. A thread whose latest message is the
+  // user's own reply has nothing new to classify — it lands on skipped-seen below.
+  const latest = latestInbound(await fetchMessages(threadId));
   if (!latest) return 'no-change';
+
+  // A human ruled on this thread at this message. Never overwrite that — but a NEWER message
+  // is new evidence, and freezing the thread forever is what left corrected applications stuck
+  // when the next-round reply landed in the same thread.
+  if (await storage.isManuallySet(threadId, latest.id)) return 'skipped-manual';
 
   // Already classified at this message — don't pay to look again.
   if (record?.lastClassifiedMessageId === latest.id) return 'skipped-seen';
 
+  const apps = await storage.get('applications');
+
+  // The application that owns this thread, if any. Usually `record.appId`; if that app was
+  // merged away (a classify pass running during the merge writes its stale `appId` back), the
+  // app that lists the thread now. Finding it here, before any matching, is what stops a re-match
+  // that came back `none` from recreating the merged duplicate.
+  let appId =
+    record?.appId && apps[record.appId]
+      ? record.appId
+      : (Object.keys(apps).find((id) => apps[id].threadIds.includes(threadId)) ?? null);
+
+  // A thread already attached to an application is job mail by definition: its latest reply
+  // ("Are you free Tuesday?") often carries no application phrase at all. Only unattached
+  // threads face stage 1, and an attachment is never dropped because a reply failed it.
+  const known = appId !== null;
+
   // Stage 1 runs on metadata alone — subject, sender, Gmail's snippet. Unrelated mail must
   // never reach the matcher, the LLM, or the body fetch below.
-  if (!isJobRelated(latest)) {
+  if (!known && !isJobRelated(latest)) {
     threads[threadId] = { appId: null, lastClassifiedMessageId: latest.id };
     return 'not-job';
   }
@@ -145,43 +260,38 @@ async function classifyOne(
   // an `error` and leaves the rowHash unstamped, so the thread is retried on the next pass.
   latest.body = await fetchBody(latest.id);
 
-  const apps = await storage.get('applications');
-
   // Phase 4 — attach the thread to an application before deciding anything about state.
   //
   // This has to happen first because an ATS rejection often arrives in a NEW thread: its own
-  // label state is `none`, and `none -> rejected` is illegal, so classifying against the thread
-  // would refuse the very transition this exists to make. State belongs to the application.
-  let appId = record?.appId ?? null;
+  // label state is `none`, so classifying against the thread would start a duplicate
+  // application instead of moving the original. State belongs to the application.
   let matchedNow = false;
+  let undecided = '';
 
   if (!appId && Object.keys(apps).length > 0) {
     const match = await matchThread(latest, apps, settings);
     if (match.kind === 'matched') {
       appId = match.appId;
       matchedNow = true;
-    }
+    } else if (match.kind === 'unmatched') undecided = match.reason;
   }
 
   const current: State = appId ? (apps[appId]?.state ?? labelState) : labelState;
-  const local = classifyLocal(latest, current);
+  const local = classifyLocal(latest, current, known);
 
   if (local.verdict === 'not-job') {
-    threads[threadId] = { appId: null, lastClassifiedMessageId: latest.id };
+    threads[threadId] = { appId: record?.appId ?? null, lastClassifiedMessageId: latest.id };
     return 'not-job';
   }
 
-  // Job-like, says something other than "I applied", but belongs to no known application.
-  // Flag rather than invent an application from a rejection — Unmatched is the honest answer.
-  if (!appId && local.verdict !== 'ambiguous' && local.state !== 'applied') {
+  // Candidates existed but none could be confirmed: guessing could corrupt one application, and
+  // starting a fresh one could duplicate it. Unmatched is the honest answer. A new confirmation
+  // is exempt — "thanks for applying" is a new application even at a known employer.
+  // With NO candidates at all, nothing is flagged: commit() starts a new application at
+  // whatever state the mail shows (Easy Apply and referrals send no confirmation first).
+  if (undecided && !(local.verdict === 'heuristic' && local.state === 'applied')) {
     await setUnmatched(threadId, true);
-    await flagForReview(
-      threadId,
-      latest,
-      `unmatched ${local.state} — no application found`,
-      '',
-      '',
-    );
+    await flagForReview(threadId, latest, `unmatched — ${undecided}`, '', '');
     threads[threadId] = { appId: null, lastClassifiedMessageId: latest.id };
     return 'unmatched';
   }
@@ -189,7 +299,7 @@ async function classifyOne(
   if (local.verdict === 'heuristic') {
     if (local.state === current) {
       threads[threadId] = { appId, lastClassifiedMessageId: latest.id };
-      if (matchedNow && appId) await attachThread(appId, threadId, latest);
+      if (appId) await attachThread(appId, threadId, latest);
       return 'no-change';
     }
     await commit(threadId, current, local.state, latest, 'heuristic', threads, appId, matchedNow);
@@ -226,7 +336,9 @@ async function classifyOne(
 
   if (verdict.state === 'no_change') {
     threads[threadId] = { appId, lastClassifiedMessageId: latest.id };
-    if (matchedNow && appId) await attachThread(appId, threadId, latest);
+    // Also for already-attached threads: it bumps lastInboundTs, so an application that is
+    // still corresponding is never swept to Ghosted.
+    if (appId) await attachThread(appId, threadId, latest);
     return 'no-change';
   }
 
@@ -270,8 +382,10 @@ async function commit(
   } = {},
 ) {
   let appId = existingAppId;
-  if (!appId && to === 'applied') appId = await createApplication(threadId, msg, extra);
-  else if (appId) {
+  // Any state, not just `applied`: the first mail Malone sees for an application is often
+  // already an interview invite or a rejection.
+  if (!appId) appId = await createApplication(threadId, msg, to, extra);
+  else {
     if (matchedNow) await attachThread(appId, threadId, msg);
     await touchApplication(appId, to, msg);
   }
@@ -283,7 +397,7 @@ async function commit(
   // read here can miss a thread that was just attached and leave it wearing the old colour.
   const targets = await storage.atomic(async () => {
     const apps = await storage.get('applications');
-    return appId ? (apps[appId]?.threadIds ?? [threadId]) : [threadId];
+    return apps[appId]?.threadIds ?? [threadId];
   });
 
   // setState already strips Malone/Unmatched as part of its removeLabelIds, so a follow-up
@@ -293,7 +407,7 @@ async function commit(
   threads[threadId] = { appId, lastClassifiedMessageId: msg.id };
 
   await storage.appendTransition({
-    appId: appId ?? '',
+    appId,
     threadId,
     messageId: msg.id,
     from,
@@ -307,22 +421,30 @@ async function commit(
   });
 }
 
+/** A sender domain worth remembering: specific to one employer, not an ATS root or webmail. */
+const learnable = (msg: MessageMeta) => {
+  const d = domainOf(msg.from);
+  // A calendar invite's domain (google.com) belongs to the calendar, not the employer.
+  return d && !isSharedDomain(d) && !isCalendarSender(msg.from) ? d : null;
+};
+
 async function createApplication(
   threadId: string,
   msg: MessageMeta,
+  state: State,
   extra: { company?: string; role?: string },
 ): Promise<string> {
   return storage.atomic(async () => {
     const apps = await storage.get('applications');
     const appId = `app_${msg.id}`;
-    const domain = domainOf(msg.from);
+    const domain = learnable(msg);
 
     apps[appId] = {
-      company: extra.company || companyFrom(msg.from),
+      company: extra.company || companyOf(msg),
       role: extra.role || msg.subject.slice(0, 80),
       senderDomains: domain ? [domain] : [],
       threadIds: [threadId],
-      state: 'applied',
+      state,
       alert: false,
       lastInboundTs: msg.ts,
       createdAt: Date.now(),
@@ -341,8 +463,9 @@ function attachThread(appId: string, threadId: string, msg: MessageMeta) {
 
     if (!app.threadIds.includes(threadId)) app.threadIds.push(threadId);
     // The registry grows: a domain that needed the LLM once is decisive for free next time.
-    const domain = domainOf(msg.from);
+    const domain = learnable(msg);
     if (domain && !app.senderDomains.includes(domain)) app.senderDomains.push(domain);
+    app.lastInboundTs = Math.max(app.lastInboundTs, msg.ts);
 
     await storage.set('applications', apps);
   });
@@ -354,10 +477,10 @@ function touchApplication(appId: string, state: State, msg: MessageMeta) {
     const app = apps[appId];
     if (!app) return;
 
-    const domain = domainOf(msg.from);
+    const domain = learnable(msg);
     if (domain && !app.senderDomains.includes(domain)) app.senderDomains.push(domain);
     app.state = state;
-    app.lastInboundTs = msg.ts;
+    app.lastInboundTs = Math.max(app.lastInboundTs, msg.ts);
     await storage.set('applications', apps);
   });
 }

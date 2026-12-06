@@ -12,6 +12,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { classifyWithLlm, parseVerdict } from '../lib/llm.ts';
+import { PROVIDERS } from '../lib/providers.ts';
 import { buildMatchPrompt, parseMatch } from '../lib/matcher.ts';
 import type { MessageMeta } from '../lib/classify.ts';
 import type { Settings } from '../lib/storage.ts';
@@ -36,7 +37,7 @@ if (!key) {
 const settings: Settings = {
   provider: 'groq',
   apiKeys: { groq: key },
-  modelId: process.env.MALONE_MODEL || 'llama-3.3-70b-versatile',
+  modelId: process.env.MALONE_MODEL || PROVIDERS.groq.defaultModel,
   enabledViews: [],
 };
 
@@ -50,7 +51,39 @@ const msg = (subject: string, from: string, snippet = ''): MessageMeta => ({
 });
 
 /** The genuinely ambiguous cases — the only mail that should ever reach stage 3. */
-const CASES: { msg: MessageMeta; current: 'applied' | 'progressing'; expect: string }[] = [
+const CASES: { msg: MessageMeta; current: 'none' | 'applied' | 'progressing'; expect: string }[] = [
+  // --- v2 prompt: the three flaws ---
+  {
+    // Flaw 1. Clears stage 1 ("interest in"), but is a sign-up, not an application.
+    msg: msg(
+      'Thank you for your interest in Stripe',
+      'no-reply@greenhouse.io',
+      'Thanks for signing up for job alerts from Stripe. We will email you when new roles that match your interests open up.',
+    ),
+    current: 'none',
+    expect: 'no_change',
+  },
+  {
+    // Flaw 2/3. HR writes directly, in a new thread, with no application on file.
+    msg: msg(
+      'Interview availability - Software Engineer',
+      'Priya Sharma <priya@pearson.com>',
+      'Hi Alex, thanks for applying to the Software Engineer role at Pearson. We would like to schedule a 45-minute technical interview. Please share your availability for next week.',
+    ),
+    current: 'none',
+    expect: 'progressing',
+  },
+  {
+    // Flaw 2. An offer straight after applying; the interview was never seen.
+    msg: msg(
+      'Your offer from Mastercard',
+      'people@mastercard.com',
+      'Dear Alex, we are delighted to extend you an offer for the Software Engineer I position. Please find the details attached.',
+    ),
+    current: 'applied',
+    expect: 'offer',
+  },
+  // --- original cases ---
   {
     msg: msg(
       'An update on your application for Software Engineer I at Mastercard',

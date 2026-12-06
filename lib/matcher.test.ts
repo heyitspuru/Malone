@@ -105,6 +105,37 @@ assert.deepEqual(jobRefs('Req #: REQ-4821 for the role'), ['REQ-4821']);
   assert.equal(candidates.length, 0);
 }
 
+// --- Flaw 3: HR writes directly, in a new thread -----------------------------
+{
+  // The application was created from Workday mail, so it knows no pearson.com address.
+  const apps = { p: app('Pearson', 'Apprentice, Software Engineer', ['pearson.wd3.myworkday.com']) };
+  const hr = msg('Priya Sharma <priya@pearson.com>', 'Interview availability - Software Engineer');
+  assert.equal(preFilter(hr, apps).candidates[0]?.appId, 'p', 'company name in the sender address surfaces it');
+
+  // Named only in the body.
+  const bodyOnly = { ...msg('Recruiter <jane@gmail.com>', 'Next round'), body: 'Hi, following your Pearson application…' };
+  assert.equal(preFilter(bodyOnly, apps).candidates[0]?.appId, 'p', 'the body is searched too');
+}
+
+// Review I7: invite boilerplate must not make Google/Microsoft applications candidates for
+// every calendar invite (which would turn new-thread invites into Unmatched).
+{
+  const apps = { g: app('Google', 'SWE', ['google.com']), m: app('Microsoft', 'SDE', ['microsoft.com']) };
+  const invite = {
+    ...msg('Google Calendar <calendar-notification@google.com>', 'Invitation: Interview with Pearson @ Tue'),
+    body: 'Join with Google Meet meet.google.com/abc  Or join via Microsoft Teams',
+  };
+  assert.equal(preFilter(invite, apps).candidates.length, 0);
+}
+
+// Legacy junk from before companyOf: an app named after its ATS, holding the ATS root domain,
+// must not become a candidate for every email that ATS sends.
+{
+  const legacy = { j: app('Myworkday', 'Thanks for applying', ['myworkday.com']) };
+  const other = msg('stripe@myworkday.com', 'Your application to Stripe');
+  assert.equal(preFilter(other, legacy).candidates.length, 0);
+}
+
 // --- Company-name matching is word-boundary, not substring -------------------
 assert.equal(mentionsCompany('we use a generic approach', 'GE Healthcare'), false, '"GE" must not match "generic"');
 assert.equal(mentionsCompany('update from GE Healthcare', 'GE Healthcare'), true);
