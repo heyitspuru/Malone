@@ -38,7 +38,7 @@ export type Transition = {
   messageId: string;
   from: State;
   to: State;
-  source: 'heuristic' | 'llm' | 'manual';
+  source: 'heuristic' | 'llm' | 'manual' | 'timer'; // timer = the daily Ghosted sweep
   inputSnapshot: { subject: string; snippetHash: string };
   modelId?: string;
   promptVersion?: string;
@@ -70,7 +70,7 @@ export type Schema = {
   transitions: Transition[];
   needsReview: Record<string, ReviewItem>;
   settings: Settings;
-  syncState: { lastFullScanTs: number };
+  syncState: { lastFullScanTs: number; lastGhostSweepTs?: number };
 };
 
 export const DEFAULTS: Schema = {
@@ -146,10 +146,23 @@ export function appendTransition(t: Transition): Promise<void> {
   });
 }
 
-/** A manual correction is final: the classifier must never overwrite one. */
-export async function isManuallySet(threadId: string): Promise<boolean> {
-  const log = await get('transitions');
-  return log.some((t) => t.threadId === threadId && t.source === 'manual');
+/**
+ * A manual correction is final for the message it was made at: the classifier never overwrites
+ * it. A newer message in the thread is new evidence and is classified forward from the
+ * corrected state. Records from before messageIds were stored (`''`) stay final forever — there
+ * is no telling which message they were made at.
+ */
+export function isFinalAt(log: Transition[], threadId: string, latestMessageId: string): boolean {
+  return log.some(
+    (t) =>
+      t.threadId === threadId &&
+      t.source === 'manual' &&
+      (t.messageId === '' || t.messageId === latestMessageId),
+  );
+}
+
+export async function isManuallySet(threadId: string, latestMessageId: string): Promise<boolean> {
+  return isFinalAt(await get('transitions'), threadId, latestMessageId);
 }
 
 /** Wipes every key we own. Labels are handled separately — see clearData in the worker. */

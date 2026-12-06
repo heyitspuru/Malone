@@ -3,7 +3,16 @@
  * No framework on purpose — this is one file of asserts over pure functions.
  */
 import assert from 'node:assert/strict';
-import { LEGAL, canTransition, legalNext, labelFor, stateFromLabel, type State } from './state.ts';
+import {
+  LEGAL,
+  GHOST_AFTER_MS,
+  canTransition,
+  dueForGhost,
+  legalNext,
+  labelFor,
+  stateFromLabel,
+  type State,
+} from './state.ts';
 
 const STATES = Object.keys(LEGAL) as State[];
 
@@ -23,10 +32,20 @@ assert.ok(canTransition('rejected', 'done'));
 // Rejection straight from applied — the common case, and the documented deviation.
 assert.ok(canTransition('applied', 'rejected'));
 
-// No going backwards, and no skipping the pipeline.
+// Forward skips: intermediate mail is often never seen.
+assert.ok(canTransition('applied', 'offer'));
+assert.ok(canTransition('none', 'progressing'));
+assert.ok(canTransition('none', 'offer'));
+assert.ok(canTransition('none', 'rejected'));
+assert.ok(canTransition('ghosted', 'offer'));
+
+// No going backwards — this is the injection guard.
 assert.ok(!canTransition('rejected', 'applied'));
+assert.ok(!canTransition('rejected', 'progressing'));
 assert.ok(!canTransition('offer', 'progressing'));
-assert.ok(!canTransition('none', 'offer'));
+assert.ok(!canTransition('offer', 'applied'));
+assert.ok(!canTransition('progressing', 'applied'));
+assert.ok(!canTransition('none', 'ghosted')); // nothing to be ghosted on
 assert.ok(!canTransition('done', 'applied'));
 
 // done is terminal: nothing leaves it.
@@ -49,5 +68,25 @@ for (const s of STATES) {
 assert.equal(stateFromLabel('Job application tracker'), null);
 assert.equal(stateFromLabel('IMPORTANT'), null);
 assert.equal(stateFromLabel('Malone/Unmatched'), null); // not a pipeline state
+
+// --- Ghosted sweep ------------------------------------------------------------
+{
+  const now = 100 * 86_400_000;
+  const days = (d: number) => now - d * 86_400_000;
+  const due = dueForGhost(
+    {
+      stale: { state: 'applied', lastInboundTs: days(15) },
+      staleInterview: { state: 'progressing', lastInboundTs: days(20) },
+      fresh: { state: 'applied', lastInboundTs: days(13) },
+      rejected: { state: 'rejected', lastInboundTs: days(60) }, // closed: never ghosted
+      already: { state: 'ghosted', lastInboundTs: days(60) },
+      offer: { state: 'offer', lastInboundTs: days(60) }, // ball is in the candidate's court
+      unknown: { state: 'applied', lastInboundTs: 0 }, // never recorded is not "silent since 1970"
+    },
+    now,
+  );
+  assert.deepEqual(due.sort(), ['stale', 'staleInterview']);
+  assert.equal(GHOST_AFTER_MS, 14 * 86_400_000);
+}
 
 console.log('state machine: all checks passed');

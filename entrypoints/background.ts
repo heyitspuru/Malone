@@ -7,11 +7,13 @@ import {
   fetchStates,
   setState,
   setAlert,
+  fetchMessages,
+  latestInbound,
 } from '@/lib/gmail';
 import type { Request, Response } from '@/lib/messages';
-import { appendTransition, wipe, get, set } from '@/lib/storage';
+import { appendTransition, atomic, wipe, get, set } from '@/lib/storage';
 import { classifyThreads } from '@/lib/pipeline';
-import type { State } from '@/lib/state';
+import { canTransition, type State } from '@/lib/state';
 
 /**
  * The worker holds OAuth + Gmail API calls and nothing else — MV3 kills it after ~30s idle,
@@ -50,19 +52,26 @@ function handle(req: Request): Promise<unknown> {
       return classifyThreads(req.threads);
     case 'resetClassification':
       return resetClassification();
+    case 'mergeApps':
+      return mergeApps(req.from, req.into);
   }
 }
 
 /**
  * Clears the "already looked at this" markers so the next scan reclassifies everything.
- * Deliberately keeps `applications` (so the matcher's registry survives) and `transitions`
- * (the append-only log, which is also where manual corrections live and therefore how they
- * stay permanent).
+ * Deliberately keeps `applications` (so the matcher's registry survives), `transitions` (the
+ * append-only log, which is also where manual corrections live) and each thread's `appId`.
+ * Wiping the links sent every attached thread back through stage 1 and the matcher, and any
+ * missed match now starts a new application — so one click duplicated the inbox.
  */
 async function resetClassification(): Promise<{ cleared: number }> {
-  const threads = await get('threads');
-  const count = Object.keys(threads).length;
-  await set('threads', {});
+  const count = await atomic(async () => {
+    const threads = await get('threads');
+    for (const id of Object.keys(threads))
+      threads[id] = { appId: threads[id].appId, lastClassifiedMessageId: '' };
+    await set('threads', threads);
+    return Object.keys(threads).length;
+  });
   await set('needsReview', {});
   // Re-classifying is an explicit instruction to start working again.
   await browser.storage.local.set({ paused: false });
@@ -81,21 +90,99 @@ async function statesFor(threadIds: string[]) {
 }
 
 /**
- * A palette correction. Recorded with source:'manual', which Phase 3's classifier must treat as
- * final — `isManuallySet` excludes the thread from re-classification.
+ * A palette correction. Recorded with source:'manual' at the thread's latest message, which the
+ * classifier treats as final for that message (`isManuallySet`). A newer message moves forward
+ * from here, so the application's state is updated too — otherwise the next classification
+ * would start from the old, wrong state.
  */
 async function manualSetState(threadId: string, state: State | null) {
   const before = (await fetchStates())[threadId];
+  // Read before writing the label: if this throws, nothing has changed. The other order left a
+  // relabelled thread with no manual record, which the classifier could then overwrite.
+  // The same message the classifier keys on — the newest one the user did not send.
+  const messageId = latestInbound(await fetchMessages(threadId))?.id ?? '';
   await setState(threadId, state);
 
+  const appId = await atomic(async () => {
+    const [apps, threads] = await Promise.all([get('applications'), get('threads')]);
+    const id =
+      threads[threadId]?.appId ??
+      Object.keys(apps).find((a) => apps[a].threadIds.includes(threadId)) ??
+      '';
+    if (!id || !apps[id]) return '';
+
+    if (state) {
+      apps[id].state = state;
+      // The user just vouched for this state, so the 14-day Ghosted clock restarts. Without
+      // this, correcting a ghosted app back to Progressing is undone by the next daily sweep.
+      apps[id].lastInboundTs = Date.now();
+    } else {
+      // Untrack means "this thread is not part of that application". Left attached, the next
+      // commit or ghost sweep would repaint the thread the user just cleared, and its next
+      // message would skip stage 1 as known job mail.
+      apps[id].threadIds = apps[id].threadIds.filter((t) => t !== threadId);
+      if (threads[threadId]) threads[threadId].appId = null;
+      await set('threads', threads);
+    }
+    await set('applications', apps);
+    return id;
+  });
+
   await appendTransition({
-    appId: '',
+    appId,
     threadId,
-    messageId: '',
+    messageId,
     from: before?.state ?? 'none',
     to: state ?? 'none',
     source: 'manual',
     inputSnapshot: { subject: '', snippetHash: '' },
+    ts: Date.now(),
+  });
+}
+
+/**
+ * Folds one application into another — the fix for a duplicate, which creating applications at
+ * any state can occasionally produce. Worker-side because the popup writing `applications`
+ * would race the classifier.
+ *
+ * The merged application takes whichever state is further along. The common case is a
+ * rejection that landed in a new thread, wasn't matched, and started its own app: merging it
+ * into the original Applied app must keep Rejected, not silently drop it.
+ */
+async function mergeApps(from: string, into: string) {
+  if (from === into) return;
+  const merged = await atomic(async () => {
+    const apps = await get('applications');
+    const a = apps[from];
+    const b = apps[into];
+    if (!a || !b) return null;
+
+    const before = b.state;
+    if (canTransition(b.state, a.state)) b.state = a.state;
+    for (const t of a.threadIds) if (!b.threadIds.includes(t)) b.threadIds.push(t);
+    for (const d of a.senderDomains) if (!b.senderDomains.includes(d)) b.senderDomains.push(d);
+    b.lastInboundTs = Math.max(a.lastInboundTs, b.lastInboundTs);
+    delete apps[from];
+    await set('applications', apps);
+
+    const threads = await get('threads');
+    for (const t of a.threadIds) if (threads[t]) threads[t].appId = into;
+    await set('threads', threads);
+    return { threadIds: [...b.threadIds], from: before, to: b.state };
+  });
+  if (!merged) return;
+
+  // Every thread of the merged app, not only the moved ones: if the state advanced, the
+  // original threads must turn too.
+  for (const t of merged.threadIds) await setState(t, merged.to);
+  await appendTransition({
+    appId: into,
+    threadId: '', // not a per-thread correction: must not freeze any thread
+    messageId: '',
+    from: merged.from,
+    to: merged.to,
+    source: 'manual',
+    inputSnapshot: { subject: `merged ${from} into ${into}`, snippetHash: '' },
     ts: Date.now(),
   });
 }

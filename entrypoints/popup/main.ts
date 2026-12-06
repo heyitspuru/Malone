@@ -132,7 +132,7 @@ async function renderApps() {
   }
 
   list.replaceChildren(
-    ...rows.map(([, app]) => {
+    ...rows.map(([id, app]) => {
       const li = document.createElement('li');
       li.className = 'item';
 
@@ -162,6 +162,29 @@ async function renderApps() {
       when.className = 'when';
       when.textContent = ago(app.lastInboundTs);
       meta.append(chip, when);
+
+      // Duplicate fix: a mail Malone couldn't link starts its own application. Native <select>
+      // so it is keyboard- and screen-reader-usable for free.
+      const others = Object.entries(apps).filter(([o]) => o !== id);
+      if (others.length > 0) {
+        const merge = document.createElement('select');
+        merge.className = 'merge';
+        merge.setAttribute('aria-label', `Merge ${app.company} into another application`);
+        merge.append(new Option('Merge into…', ''));
+        for (const [o, other] of others)
+          merge.append(new Option(`${other.company} — ${other.role}`.slice(0, 60), o));
+        merge.addEventListener('change', async () => {
+          const into = merge.value;
+          if (!into) return;
+          if (!confirm(`Merge "${app.company} — ${app.role}" into "${apps[into].company} — ${apps[into].role}"? The merged application keeps whichever status is further along.`)) {
+            merge.value = '';
+            return;
+          }
+          await send({ type: 'mergeApps', from: id, into });
+          await renderApps();
+        });
+        meta.append(merge);
+      }
 
       li.append(dot, who, meta);
       return li;

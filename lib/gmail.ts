@@ -95,32 +95,99 @@ export async function readableLabels(): Promise<Map<string, string>> {
   return resolveLabels(false);
 }
 
+/**
+ * How our labels look in Gmail itself.
+ *
+ * Hidden from the sidebar: they are Malone's state store, not folders anyone browses, and seven
+ * entries under "Malone" were pure clutter. Still shown as a tag on each row, coloured to match
+ * the stripe, so the phone app (which never runs the extension) shows the status at a glance.
+ * Still searchable: `label:Malone-Rejected`.
+ *
+ * Gmail accepts only colours from its fixed label palette, so these are the nearest legible
+ * palette entries to paint.ts's stripe colours, not the stripe hexes themselves.
+ */
+const VISIBILITY = { labelListVisibility: 'labelHide', messageListVisibility: 'show' } as const;
+const COLOUR: Record<LabelName, { backgroundColor: string; textColor: string }> = {
+  'Malone/Applied': { backgroundColor: '#fad165', textColor: '#000000' },
+  'Malone/Progressing': { backgroundColor: '#0b804b', textColor: '#ffffff' },
+  'Malone/Offer': { backgroundColor: '#8e63ce', textColor: '#ffffff' },
+  'Malone/Rejected': { backgroundColor: '#cc3a21', textColor: '#ffffff' },
+  'Malone/Ghosted': { backgroundColor: '#3c78d8', textColor: '#ffffff' },
+  'Malone/Alert': { backgroundColor: '#ffad47', textColor: '#000000' },
+  'Malone/Unmatched': { backgroundColor: '#cccccc', textColor: '#000000' },
+};
+
+type GmailLabel = {
+  id: string;
+  name: string;
+  labelListVisibility?: string;
+  messageListVisibility?: string;
+  color?: { backgroundColor?: string; textColor?: string };
+};
+
+/**
+ * Brings existing labels to the look above — labels created before it existed are shown in the
+ * sidebar and uncoloured. Patches only what differs, so after the first run this costs nothing.
+ *
+ * Never throws. This is cosmetic: a colour Gmail refuses must not stop a status being written.
+ */
+async function styleLabels(labels: GmailLabel[]) {
+  for (const l of labels) {
+    // The bare "Malone" parent, if Gmail or the user made one, would otherwise sit empty in
+    // the sidebar once its children are hidden. Hidden only — never deleted, it isn't ours.
+    const want =
+      l.name === 'Malone'
+        ? { labelListVisibility: 'labelHide' }
+        : LABELS.includes(l.name as LabelName)
+          ? { ...VISIBILITY, color: COLOUR[l.name as LabelName] }
+          : null;
+    if (!want) continue;
+
+    const differs =
+      l.labelListVisibility !== want.labelListVisibility ||
+      ('messageListVisibility' in want && l.messageListVisibility !== want.messageListVisibility) ||
+      ('color' in want &&
+        (l.color?.backgroundColor !== want.color.backgroundColor ||
+          l.color?.textColor !== want.color.textColor));
+    if (!differs) continue;
+
+    try {
+      await api(`/labels/${l.id}`, { method: 'PATCH', body: JSON.stringify(want) });
+    } catch (e) {
+      console.warn('[malone] could not style label', l.name, e);
+    }
+  }
+}
+
 async function resolveLabels(create: boolean): Promise<Map<string, string>> {
-  const { labels } = await api<{ labels: { id: string; name: string }[] }>('/labels');
+  const { labels } = await api<{ labels: GmailLabel[] }>('/labels');
   const byName = new Map(labels.map((l) => [l.name, l.id]));
 
   for (const name of LABELS) {
     if (byName.has(name) || !create) continue;
     try {
-      const made = await api<{ id: string }>('/labels', {
+      // Created plain (visibility only) and coloured by styleLabels below, so a refused colour
+      // can never fail the creation itself.
+      const made = await api<GmailLabel>('/labels', {
         method: 'POST',
-        body: JSON.stringify({
-          name,
-          labelListVisibility: 'labelShow',
-          messageListVisibility: 'show',
-        }),
+        body: JSON.stringify({ name, ...VISIBILITY }),
       });
+      labels.push(made);
       byName.set(name, made.id);
     } catch (e) {
       // 409 means someone else created it first — that's success, not failure. Re-read to
       // pick up the id rather than treating a benign race as an error.
       if (!String(e).includes('409')) throw e;
-      const { labels: again } = await api<{ labels: { id: string; name: string }[] }>('/labels');
+      const { labels: again } = await api<{ labels: GmailLabel[] }>('/labels');
       const found = again.find((l) => l.name === name);
       if (!found) throw e;
+      labels.push(found);
       byName.set(name, found.id);
     }
   }
+  // Write path only: read paths must never change anything in Gmail (see readableLabels). The
+  // ensureLabels cache makes this run once per worker lifetime, not once per write.
+  if (create) await styleLabels(labels);
   return new Map(
     LABELS.map((name) => [name, byName.get(name)]).filter(
       (e): e is [string, string] => e[1] !== undefined,
@@ -304,6 +371,7 @@ export async function fetchMessages(threadId: string): Promise<MessageMeta[]> {
       id: string;
       internalDate?: string;
       snippet?: string;
+      labelIds?: string[];
       payload?: { headers?: { name: string; value: string }[] };
     }[];
   }>(`/threads/${threadId}?${q}`);
@@ -318,8 +386,19 @@ export async function fetchMessages(threadId: string): Promise<MessageMeta[]> {
       subject: header('subject'),
       snippet: m.snippet ?? '',
       ts: Number(m.internalDate ?? 0),
+      sent: m.labelIds?.includes('SENT') ?? false,
     };
   });
+}
+
+/**
+ * The newest message the user did NOT send. The user's own "just following up" is not news
+ * from the employer: classified, "Unfortunately I can't make Tuesday" read as a rejection; as a
+ * timestamp, it kept resetting the Ghosted clock on companies that never replied.
+ */
+export function latestInbound(messages: MessageMeta[]): MessageMeta | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) if (!messages[i].sent) return messages[i];
+  return undefined;
 }
 
 /** Hard cap on classified text. ~500 tokens — well inside the spec's ~1k budget. */

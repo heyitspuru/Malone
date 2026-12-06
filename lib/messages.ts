@@ -24,7 +24,9 @@ export type Request =
    * improve: without it, a thread already marked seen keeps its old (possibly wrong) label
    * forever. Manual corrections survive — they live in the transitions log, not here.
    */
-  | { type: 'resetClassification' };
+  | { type: 'resetClassification' }
+  /** Popup: fold a duplicate application into another. */
+  | { type: 'mergeApps'; from: string; into: string };
 
 export type Response<T = unknown> = { ok: true; data: T } | { ok: false; error: string };
 

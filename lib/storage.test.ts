@@ -6,7 +6,7 @@
  * so a silently dropped record is the worst failure mode here — this pins that it can't happen.
  */
 import assert from 'node:assert/strict';
-import { atomic } from './storage.ts';
+import { atomic, isFinalAt } from './storage.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -60,4 +60,18 @@ assert.deepEqual(store, [9], 'a rejected operation must not block later ones');
 store = [];
 await atomic(() => readModifyWrite(7));
 assert.deepEqual(store, [7], 'queue still works after a nested call');
+
+// --- Manual corrections: final at their message, not forever -----------------
+{
+  const t = (threadId: string, messageId: string, source: 'manual' | 'llm' = 'manual') => ({
+    appId: '', threadId, messageId, from: 'applied' as const, to: 'rejected' as const, source,
+    inputSnapshot: { subject: '', snippetHash: '' }, ts: 0,
+  });
+  const log = [t('t1', 'm5'), t('legacy', ''), t('t2', 'm9', 'llm')];
+  assert.equal(isFinalAt(log, 't1', 'm5'), true, 'never overwrite a correction at its own message');
+  assert.equal(isFinalAt(log, 't1', 'm6'), false, 'a newer message must be classified');
+  assert.equal(isFinalAt(log, 'legacy', 'anything'), true, 'pre-messageId corrections stay frozen');
+  assert.equal(isFinalAt(log, 't2', 'm9'), false, 'only manual records count');
+  assert.equal(isFinalAt([t('', '')], 'x', 'm1'), false, 'a merge record (no thread) freezes nothing');
+}
 console.log('storage write queue: all checks passed');

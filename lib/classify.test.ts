@@ -6,7 +6,16 @@
  * newsletters are exactly what a naive "contains the word interview" filter would leak.
  */
 import assert from 'node:assert/strict';
-import { classifyLocal, isJobRelated, companyFrom, hash, type MessageMeta } from './classify.ts';
+import {
+  classifyLocal,
+  isJobRelated,
+  isSharedDomain,
+  isCalendarSender,
+  companyFrom,
+  companyOf,
+  hash,
+  type MessageMeta,
+} from './classify.ts';
 import type { State } from './state.ts';
 
 const msg = (subject: string, from = 'noreply@example.com', snippet = ''): MessageMeta => ({
@@ -136,6 +145,109 @@ expect('Interview invitation', 'a@b.com', 'done', 'ambiguous');
   const v = classifyLocal(amex, 'none');
   assert.equal(v.verdict === 'heuristic' && v.state, 'applied', 'an acknowledgement is not progress');
 }
+
+// --- Flaw 1: platform housekeeping is not an application ---------------------
+// An ATS domain used to pass stage 1 on its own, so these all reached the LLM, and the
+// talent-community one was auto-labelled Applied by a bare "thank you for your interest in" rule.
+const HOUSEKEEPING = [
+  msg('Verify your candidate account', 'pearson@myworkday.com'),
+  msg('Please confirm your email address', 'no-reply@greenhouse.io'),
+  msg('Your password has been reset', 'no-reply@myworkday.com'),
+  msg('Your verification code is 482913', 'no-reply@smartrecruiters.com'),
+  msg('New jobs matching your profile', 'jobs@lever.co'),
+  msg('Job alert: 12 new Software Engineer roles', 'alerts@icims.com'),
+  msg('Thank you for joining our Talent Community', 'talent@greenhouse.io'),
+  msg('Your account has been created', 'no-reply@myworkday.com'),
+];
+for (const m of HOUSEKEEPING)
+  assert.equal(isJobRelated(m), false, `housekeeping reached the LLM: "${m.subject}"`);
+
+// Interest-only mail now goes to the model instead of being auto-applied.
+expect('Thank you for your interest in Stripe', 'a@b.com', 'none', 'ambiguous');
+// Real confirmations still resolve for free.
+expect('Thank you for applying to Stripe', 'a@b.com', 'none', 'applied');
+// A rejection that mentions the talent pool in its body is still a rejection (noise is subject-only).
+assert.equal(
+  isJobRelated(msg('Your application to Pearson', 'a@b.com', "Unfortunately… we'll keep you in our talent pool")),
+  true,
+);
+
+// --- Flaw 2: interview traffic that carries no ATS phrase --------------------
+const INTERVIEW = [
+  msg('Interview availability - Software Engineer', 'priya@pearson.com'),
+  msg('Invitation: Technical Interview @ Tue 3pm', 'calendar-notification@google.com'),
+  msg("You've been invited to a coding test by Pearson", 'support@hackerrank.com'),
+];
+for (const m of INTERVIEW) assert.equal(isJobRelated(m), true, `stage 1 dropped an interview: "${m.subject}"`);
+// Assessment platforms also send marketing; their sender alone is not enough.
+assert.equal(isJobRelated(msg('HackerRank Weekly: top 10 SQL tricks', 'news@hackerrank.com')), false);
+// Plural "interviews" stays a newsletter.
+assert.equal(isJobRelated(msg('How I scheduled 30 interviews in a month', 'noreply@medium.com')), false);
+
+// Review I1: the widened stage 1 must not let newsletters and platform marketing through.
+const STILL_NOT_JOB = [
+  msg('5 interview scheduling mistakes recruiters hate', 'news@substack.com'),
+  msg('Interview prep masterclass: your invitation to our webinar', 'noreply@medium.com'),
+  msg('Your next interview: how to slot it in', 'news@linkedin.com'),
+  msg('Join the HackerRank Hiring Challenge', 'events@hackerrank.com'),
+  msg('Test your skills this weekend', 'news@hackerrank.com'),
+  msg('You are invited: CodeSignal Developer Summit', 'events@codesignal.com'),
+];
+for (const m of STILL_NOT_JOB) assert.equal(isJobRelated(m), false, `newsletter leaked: "${m.subject}"`);
+
+// Review M8: subjects the noise filter must NOT eat.
+assert.equal(isJobRelated(msg('Your application – we have added you to our talent pool', 'a@b.com')), true);
+assert.equal(isJobRelated(msg('Your HireVue interview access link', 'noreply@hirevue.com')), true);
+
+// Forward skips, now legal: an offer straight after applying.
+expect('We are pleased to offer you the position', 'a@b.com', 'applied', 'offer');
+
+// Review C1: from `none`, only a confirmation is free. Everything else asks the model — the
+// broad in-application rules read first-contact marketing as rejections.
+expect('Interview invitation for your application', 'a@b.com', 'none', 'ambiguous');
+{
+  const talent: MessageMeta = {
+    ...msg('Thank you for your interest in Pearson', 'no-reply@myworkday.com'),
+    body: 'Unfortunately we did not find a matching role right now. Join our talent community to hear about new openings.',
+  };
+  assert.equal(classifyLocal(talent, 'none').verdict, 'ambiguous', 'first-contact "unfortunately" must not create a Rejected app');
+  // The same wording inside a known application is still decided for free.
+  assert.equal(classifyLocal(talent, 'applied').verdict, 'heuristic');
+}
+
+// A reply in a thread already attached to an application skips stage 1 entirely.
+{
+  const reply = msg('Re: Software Engineer', 'priya@pearson.com', 'Are you free Tuesday at 3?');
+  assert.equal(classifyLocal(reply, 'applied').verdict, 'not-job', 'unattached: stage 1 drops it');
+  assert.equal(classifyLocal(reply, 'applied', true).verdict, 'ambiguous', 'attached: goes to the model');
+}
+
+// --- Flaw 3: the employer, not the ATS ----------------------------------------
+const co = (from: string, subject = '', snippet = '') => companyOf({ from, subject, snippet });
+assert.equal(co('Pearson Careers <pearson@myworkday.com>'), 'Pearson');
+assert.equal(co('pearson@pearson.wd3.myworkday.com'), 'Pearson');
+assert.equal(co('Workday <pearson@myworkday.com>'), 'Pearson', 'display name that is only the ATS is skipped');
+assert.equal(co('no-reply@greenhouse.io', 'Thanks for applying to Stripe!'), 'Stripe');
+assert.equal(
+  co('hccz.fa.sender@workflow.mail.em3.oraclecloud.com', 'CV Reviewed', 'Thank you for your interest in Pearson. We truly'),
+  'Pearson',
+);
+assert.equal(co('Priya Sharma <priya@pearson.com>'), 'Pearson', 'a person on a company domain names the company');
+assert.equal(co('careers@stripe.com'), 'Stripe');
+assert.equal(co('no-reply@greenhouse.io', 'Update'), 'Unknown', 'never the ATS name');
+assert.equal(co('Recruiter <jane.doe@gmail.com>', 'Your application to Acme Corp'), 'Acme Corp');
+// Review I7: a calendar invite is not from Google-the-employer.
+assert.equal(co('Google Calendar <calendar-notification@google.com>', 'Invitation: Technical Interview @ Tue'), 'Unknown');
+assert.equal(co('Google Calendar <calendar-notification@google.com>', 'Invitation: Interview with Pearson @ Tue'), 'Pearson');
+assert.ok(isCalendarSender('Google Calendar <calendar-notification@google.com>'));
+assert.ok(!isCalendarSender('Google Careers <careers@google.com>'), 'Google the employer stays Google');
+// Review M4: Greenhouse's real sending domain is an ATS, not a company.
+assert.equal(co('no-reply@us.greenhouse-mail.io', 'Thanks for applying to Stripe!'), 'Stripe');
+
+assert.ok(isSharedDomain('myworkday.com'));
+assert.ok(isSharedDomain('gmail.com'));
+assert.ok(!isSharedDomain('pearson.wd3.myworkday.com'), 'per-employer ATS subdomains stay learnable');
+assert.ok(!isSharedDomain('pearson.com'));
 
 // --- Helpers ------------------------------------------------------------------
 assert.equal(companyFrom('careers@stripe.com'), 'Stripe');

@@ -21,7 +21,8 @@ export const PROVIDERS = {
     label: 'Groq',
     origin: 'https://api.groq.com',
     path: '/openai/v1/chat/completions',
-    defaultModel: 'llama-3.3-70b-versatile',
+    // Validated live 2026-12-06: 7/7 on the ambiguous set, ~0.7s per call.
+    defaultModel: 'openai/gpt-oss-120b',
     shape: 'openai',
     keyUrl: 'https://console.groq.com/keys',
     note: 'OpenAI-compatible. Fast and cheap for this workload.',
@@ -41,7 +42,18 @@ export function providerOf(id: string) {
   return PROVIDERS[id as ProviderId] ?? PROVIDERS.anthropic;
 }
 
-/** True when `model` is just some other provider's default, i.e. safe to auto-replace. */
+/**
+ * Former defaults the provider has since retired. A stored setting still naming one would make
+ * every call 404 — and every thread land in review — so it resolves to the current default.
+ */
+const RETIRED = new Set(['llama-3.3-70b-versatile']);
+
+/** True when `model` is just some (current or former) default, i.e. safe to auto-replace. */
 export function isDefaultModel(model: string): boolean {
-  return Object.values(PROVIDERS).some((p) => p.defaultModel === model);
+  return RETIRED.has(model) || Object.values(PROVIDERS).some((p) => p.defaultModel === model);
+}
+
+/** The model to actually call: the user's choice, unless it is empty or retired. */
+export function modelFor(provider: { defaultModel: string }, chosen: string): string {
+  return !chosen || RETIRED.has(chosen) ? provider.defaultModel : chosen;
 }
